@@ -70,7 +70,7 @@ func wtBroadcastAddresses() -> [UInt32] {
     while let p = cur {
         let flags = Int32(p.pointee.ifa_flags)
         if (flags & IFF_UP) != 0 && (flags & IFF_BROADCAST) != 0 && (flags & IFF_LOOPBACK) == 0,
-           let baddr = p.pointee.ifa_broadaddr {
+           let baddr = p.pointee.ifa_dstaddr {
             if baddr.pointee.sa_family == sa_family_t(AF_INET) {
                 let sin = baddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
                 let a = sin.sin_addr.s_addr
