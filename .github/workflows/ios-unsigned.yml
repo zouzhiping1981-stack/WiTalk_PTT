@@ -1,0 +1,35 @@
+name: iOS unsigned IPA
+
+# 推送到 GitHub 后自动用 GitHub 的 macOS 云构建机编译出未签名 ipa，
+# 在 Actions 页面下载 artifact 后，用 Windows 上的 Sideloadly / 爱思助手 签名安装。
+
+on:
+  push:
+    paths:
+      - "iOS/**"
+      - ".github/workflows/ios-unsigned.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build unsigned ipa
+        run: bash iOS/build_unsigned_ipa.sh
+
+      - name: Upload ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiTalk-iOS-unsigned
+          path: iOS/WiTalk-iOS-unsigned.ipa
+          if-no-files-found: error
