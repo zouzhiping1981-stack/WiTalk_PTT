@@ -82,7 +82,7 @@ struct ContentView: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("手台对讲")
+                Text("手台对讲 v\(WProtocol.appVersionName)")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(Palette.text)
                 Button {
@@ -195,6 +195,18 @@ struct ContentView: View {
                 Text(err)
                     .font(.system(size: 12))
                     .foregroundColor(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if engine.deviceBlocked {
+                Text(engine.deviceBlockedReason.isEmpty ? "设备已被管理员遥晕/遥毙，暂停使用" : engine.deviceBlockedReason)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Palette.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let msg = engine.lastTextMessage, !msg.isEmpty {
+                Text("\u{6700}\u{8FD1}\u{6587}\u{5B57}\u{FF1A}\(msg)")
+                    .font(.system(size: 12))
+                    .foregroundColor(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -315,12 +327,14 @@ struct ContentView: View {
     // MARK: PTT area
 
     private var statusText: String {
+        if engine.deviceBlocked { return "设备已锁定（遥晕/遥毙）" }
         if engine.isTalking { return "正在发射… 松开结束" }
         if let sp = engine.activeSpeaker, !sp.isEmpty { return "\(sp) 正在讲话" }
         return "按住下方按钮开始讲话"
     }
 
     private var statusColor: Color {
+        if engine.deviceBlocked { return Palette.red }
         if engine.isTalking { return Palette.accent }
         if engine.activeSpeaker != nil { return Palette.green }
         return Palette.dim
@@ -431,6 +445,9 @@ struct ServerSettingsView: View {
                     TextField("频道口令（可留空，同频道需一致）", text: $pass)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
+                }
+                Section(header: Text("位置共享"), footer: Text("开启后，公网模式下每 30 秒向服务器上报一次位置，调度台可在地图/成员表中查看并回放轨迹。首次开启会请求定位权限。")) {
+                    Toggle("共享位置给调度台", isOn: Binding(get: { engine.locationEnabled }, set: { engine.setLocationEnabled($0) }))
                 }
                 Section(footer: Text("先在云服务器上按《公网部署指南》启动 server.js，并在防火墙/安全组放行对应 TCP 端口。App 与服务器之间为 TLS 加密，首次连接会记录服务器证书 SHA-256 指纹，之后证书变化会拒绝连接。")) {
                     Button("保存并连接") { save() }

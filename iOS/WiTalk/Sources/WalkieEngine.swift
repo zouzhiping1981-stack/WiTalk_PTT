@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import AVFoundation
 import AudioToolbox
+import Network
 
 enum AppMode: Int {
     case lan = 0
@@ -21,6 +22,7 @@ enum TalkStartResult: Equatable {
     case starting  // already transmitting / cooldown
     case error
     case offline   // public mode not connected
+    case locked    // device stunned / killed by the administrator
 }
 
 struct Peer: Identifiable, Equatable {
@@ -56,6 +58,10 @@ final class WalkieEngine: ObservableObject {
     @Published var initError: String? = nil
     @Published var notice: String? = nil
     @Published var ringBanner: String? = nil
+    @Published var deviceBlocked: Bool = false
+    @Published var deviceBlockedReason: String = ""
+    @Published var locationEnabled: Bool = false
+    @Published var lastTextMessage: String? = nil
 
     // MARK: Private state
 
@@ -74,6 +80,11 @@ final class WalkieEngine: ObservableObject {
     private var lastStartStopAt: TimeInterval = 0
     private var talkingFlag = false
     private var link: PublicLink? = nil
+    private var linkJoined = false
+    private var ctrlSeq = 0
+    private var lastLocReportAt: TimeInterval = 0
+    private var lastPresenceAt: TimeInterval = 0
+    private var locReporter: LocationReporter? = nil
 
     private let txQueue = DispatchQueue(label: "witalk.tx")
     private var transmitting = false
@@ -90,6 +101,13 @@ final class WalkieEngine: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var noticeWork: DispatchWorkItem?
     private var ringWork: DispatchWorkItem?
+
+    // Keep-alive hardening (screen locked / app in background)
+    private let pathQueue = DispatchQueue(label: "witalk.path")
+    private var pathMonitor: NWPathMonitor?
+    private var pathDebounce: DispatchWorkItem?
+    private var lastWatchdogRestartAt: TimeInterval = 0
+    private var sessionInterrupted = false
 
     private let defaultServerHost = "106.54.188.229"
 
@@ -128,6 +146,13 @@ final class WalkieEngine: ObservableObject {
         let savedPort = d.integer(forKey: "srv_port")
         serverPort = (savedPort > 0 && savedPort <= 65535) ? savedPort : PublicLink.defaultPort
         roomPass = d.string(forKey: "room_pass") ?? ""
+        locationEnabled = d.bool(forKey: "loc_share")
+        UIDevice.current.isBatteryMonitoringEnabled = true
+    }
+
+    /// Channel session key (same derivation as Android / server.js).
+    private func sessionKey() -> Data {
+        WProtocol.deriveKey(channel: channel, pass: roomPass)
     }
 
     // MARK: Lifecycle
@@ -159,7 +184,10 @@ final class WalkieEngine: ObservableObject {
         stateLock.unlock()
 
         stopLanSockets()
+        if let lr = locReporter { lr.stop() }
+        locReporter = nil
         closeCurrentLink()
+        stopPathMonitor()
         monitorTimer?.cancel()
         monitorTimer = nil
         audio?.stop()
@@ -194,6 +222,7 @@ final class WalkieEngine: ObservableObject {
             startMonitor()
             addAudioObservers()
             restartNetworking()
+            startPathMonitor()
         } catch {
             initError = "音频引擎启动失败：\(error.localizedDescription)"
             engineReady = false
@@ -240,6 +269,15 @@ final class WalkieEngine: ObservableObject {
                 self?.restartAudio()
             }
         })
+        // The audio daemon crashed or was reset: the old engine/session is dead, rebuild both.
+        observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                                        object: nil, queue: nil) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                guard let self = self, self.active else { return }
+                self.restartAudio()
+                self.restartNetworking()
+            }
+        })
     }
 
     private func removeAudioObservers() {
@@ -253,16 +291,15 @@ final class WalkieEngine: ObservableObject {
               let raw = (info[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         if type == .began {
+            sessionInterrupted = true
             DispatchQueue.main.async { self.stopTalk() }
         } else if type == .ended {
-            var options: AVAudioSession.InterruptionOptions = []
-            if let r = (info[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue {
-                options = AVAudioSession.InterruptionOptions(rawValue: r)
-            }
-            if options.contains(.shouldResume) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    self.restartAudio()
-                }
+            sessionInterrupted = false
+            // Always rebuild after an interruption, even when shouldResume is absent:
+            // leaving the engine/network dead in the background means missed calls.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                guard self.active else { return }
+                self.restartAudio()
             }
         }
     }
@@ -281,10 +318,74 @@ final class WalkieEngine: ObservableObject {
         let sid = speakerId
         let last = lastAudioAt
         stateLock.unlock()
-        guard sid != nil else { return }
-        if Date().timeIntervalSince1970 - last > 0.8 {
+        if sid != nil && Date().timeIntervalSince1970 - last > 0.8 {
             endSpurt()
         }
+        runKeepAliveWatchdog()
+        if mode == .publicNet {
+            DispatchQueue.main.async { [weak self] in
+                self?.sendLocationReport(force: false)
+                self?.sendPresence(force: false)
+            }
+        }
+    }
+
+    /// Detects and repairs a dead background state: audio engine stopped by the system,
+    /// or a public relay socket that silently stopped delivering anything.
+    private func runKeepAliveWatchdog() {
+        guard active, !sessionInterrupted else { return }
+        let now = Date().timeIntervalSince1970
+        guard now - lastWatchdogRestartAt > 3.0 else { return }
+
+        if audio?.isRunning != true {
+            lastWatchdogRestartAt = now
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.active else { return }
+                self.restartAudio()
+            }
+            return
+        }
+        if mode == .publicNet, linkState == .online, let l = currentLink() {
+            let idle = l.secondsSinceInbound()
+            if idle > 35 {
+                lastWatchdogRestartAt = now
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.active, self.mode == .publicNet else { return }
+                    self.restartNetworking()
+                }
+            }
+        }
+    }
+
+    /// Watch network path changes (Wi-Fi <-> cellular, Wi-Fi reconnect, VPN) and rebuild
+    /// sockets immediately instead of waiting on a dead UDP/TCP connection.
+    private func startPathMonitor() {
+        stopPathMonitor()
+        let m = NWPathMonitor()
+        pathMonitor = m
+        var first = true
+        m.pathUpdateHandler = { [weak self] path in
+            if first { first = false; return }
+            guard let self = self, path.status == .satisfied else { return }
+            DispatchQueue.main.async {
+                guard self.active else { return }
+                self.pathDebounce?.cancel()
+                let w = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.active else { return }
+                    self.restartNetworking()
+                }
+                self.pathDebounce = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: w)
+            }
+        }
+        m.start(queue: pathQueue)
+    }
+
+    private func stopPathMonitor() {
+        pathDebounce?.cancel()
+        pathDebounce = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
     }
 
     // MARK: Settings (persist + restart networking as needed)
@@ -332,6 +433,10 @@ final class WalkieEngine: ObservableObject {
     @discardableResult
     func startTalk() -> TalkStartResult {
         guard active, engineReady else { return .error }
+        if deviceBlocked {
+            showNotice(deviceBlockedReason.isEmpty ? "设备已被管理员遥晕/遥毙，暂停使用" : deviceBlockedReason)
+            return .locked
+        }
         if mode == .publicNet && linkState != .online {
             showNotice("公网尚未连接，暂不能讲话")
             return .offline
@@ -358,6 +463,10 @@ final class WalkieEngine: ObservableObject {
             self.transmitting = true
             self.txSeq = 0
         }
+        if mode == .publicNet {
+            // 先向服务端申请话权（SOS 时优先级 3；iOS 版本为普通优先级 0）
+            _ = sendNotice("{\"k\":\"floor\",\"op\":\"req\",\"prio\":0}")
+        }
         audio?.setTransmitting(true)
         DispatchQueue.main.async { self.isTalking = true }
         audio?.playBeep(freq: 880, ms: 80)
@@ -377,7 +486,8 @@ final class WalkieEngine: ObservableObject {
         audio?.setTransmitting(false)
         txQueue.sync { self.transmitting = false }
 
-        let end = WProtocol.packAudio(type: WProtocol.pktEnd, id: myId, seq: 0, channel: channel, payload: nil)
+        let end = WProtocol.packAudio(type: WProtocol.pktEnd, id: myId, seq: 0, channel: channel, payload: nil,
+                                      tsMs: WProtocol.nowMs(), key: sessionKey())
         sendAudioToChannel(end)
         DispatchQueue.main.async { self.isTalking = false }
         audio?.playBeep(freq: 990, ms: 70)
@@ -389,7 +499,8 @@ final class WalkieEngine: ObservableObject {
         txQueue.async { [weak self] in
             guard let self = self, self.transmitting else { return }
             let pkt = WProtocol.packAudio(type: WProtocol.pktAudio, id: self.myId,
-                                           seq: self.txSeq, channel: self.channel, payload: pcm)
+                                           seq: self.txSeq, channel: self.channel, payload: pcm,
+                                           tsMs: WProtocol.nowMs(), key: self.sessionKey())
             self.txSeq += 1
             self.sendAudioToChannel(pkt)
         }
@@ -411,7 +522,8 @@ final class WalkieEngine: ObservableObject {
 
     private func sendRing(flag: Int, targetPeerId: Int?) {
         guard active, engineReady else { return }
-        let pkt = WProtocol.packAudio(type: WProtocol.pktRing, id: myId, seq: flag, channel: channel, payload: nil)
+        let pkt = WProtocol.packAudio(type: WProtocol.pktRing, id: myId, seq: flag, channel: channel, payload: nil,
+                                      tsMs: WProtocol.nowMs(), key: sessionKey())
         if mode == .publicNet {
             guard linkState == .online, let l = currentLink() else {
                 showNotice("公网尚未连接")
@@ -497,6 +609,7 @@ final class WalkieEngine: ObservableObject {
         stateLock.lock()
         let l = link
         link = nil
+        linkJoined = false
         stateLock.unlock()
         l?.close()
     }
@@ -602,7 +715,8 @@ final class WalkieEngine: ObservableObject {
     }
 
     private func sendAnnounce(fd: Int32, type: Int) {
-        let data = WProtocol.packAnnounce(type: type, id: myId, channel: channel, name: myName)
+        let data = WProtocol.packAnnounce(type: type, id: myId, channel: channel, name: myName,
+                                          tsMs: WProtocol.nowMs(), key: sessionKey())
         for addr in wtBroadcastAddresses() {
             wtSendUDP(fd, data: data, addr: addr, port: WProtocol.discoveryPort)
         }
@@ -620,7 +734,7 @@ final class WalkieEngine: ObservableObject {
                 usleep(20_000)
                 continue
             }
-            guard let a = WProtocol.parseAnnounce(Data(buf[0..<n])) else { continue }
+            guard let a = WProtocol.parseAnnounce(Data(buf[0..<n]), key: sessionKey(), nowMs: WProtocol.nowMs()) else { continue }
             if a.id == myId { continue }
             let now = Date().timeIntervalSince1970
             if a.type == 2 {
@@ -631,7 +745,8 @@ final class WalkieEngine: ObservableObject {
             if changed { publishPeers() }
             if a.type == 0 && now - lastReplyAt > 0.25 {
                 lastReplyAt = now
-                let reply = WProtocol.packAnnounce(type: 1, id: myId, channel: channel, name: myName)
+                let reply = WProtocol.packAnnounce(type: 1, id: myId, channel: channel, name: myName,
+                                                   tsMs: WProtocol.nowMs(), key: sessionKey())
                 wtSendUDP(fd, data: reply, addr: fromAddr, port: fromPort)
             }
         }
@@ -648,7 +763,7 @@ final class WalkieEngine: ObservableObject {
                 usleep(20_000)
                 continue
             }
-            guard let pkt = WProtocol.parseAudio(Data(buf[0..<n])) else { continue }
+            guard let pkt = WProtocol.parseAudio(Data(buf[0..<n]), key: sessionKey(), nowMs: WProtocol.nowMs()) else { continue }
             handleRemotePacket(pkt)
         }
     }
@@ -709,13 +824,21 @@ final class WalkieEngine: ObservableObject {
             let linkObj = PublicLink(host: host, port: port, room: String(channel), name: myName,
                                      myId: myId, pass: roomPass, store: fpStore,
                                      onJoined: { [weak self] in
-                                         self?.publishLinkState(.online, "\(host):\(port)")
+                                         guard let self = self else { return }
+                                         self.stateLock.lock()
+                                         self.linkJoined = true
+                                         self.stateLock.unlock()
+                                         self.publishLinkState(.online, "\(host):\(port)")
+                                         self.afterJoined()
                                      },
                                      onPeers: { [weak self] members in
                                          self?.applyPublicPeers(members)
                                      },
                                      onPacket: { [weak self] pkt in
                                          self?.handleRemotePacket(pkt)
+                                     },
+                                     onSys: { [weak self] code, msg in
+                                         self?.handleSys(code, msg)
                                      })
             stateLock.lock()
             link = linkObj
@@ -779,9 +902,156 @@ final class WalkieEngine: ObservableObject {
         peerMap.removeAll()
         speakerId = nil
         speakerName = nil
+        linkJoined = false
         stateLock.unlock()
         publishPeers()
         publishSpeaker()
+    }
+
+    // MARK: v2.7 platform features (floor / device lock / location / presence / text)
+
+    private func afterJoined() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            // The server let us in, so any previous stun/kill lock is gone.
+            self.deviceBlocked = false
+            self.deviceBlockedReason = ""
+            _ = self.sendNotice("{\"k\":\"floor\",\"op\":\"hello\"}")
+            self.sendPresence(force: true)
+            self.sendLocationReport(force: true)
+        }
+    }
+
+    private func canSendNotice() -> Bool {
+        stateLock.lock()
+        let ok = linkJoined
+        stateLock.unlock()
+        return ok && currentLink() != nil
+    }
+
+    /// Send one WTA2 NOTICE packet (control JSON) to the current channel/room.
+    private func sendNotice(_ json: String) -> Bool {
+        guard mode == .publicNet, let data = json.data(using: .utf8), data.count <= WProtocol.maxCtrlPayload else { return false }
+        stateLock.lock()
+        let joined = linkJoined
+        let seq = ctrlSeq
+        if joined { ctrlSeq = (ctrlSeq + 1) & 0x7FFFFFFF }
+        stateLock.unlock()
+        guard joined, let l = currentLink() else { return false }
+        let pkt = WProtocol.packAudio(type: WProtocol.pktNotice, id: myId, seq: seq, channel: channel,
+                                      payload: data, tsMs: WProtocol.nowMs(), key: sessionKey())
+        return l.sendPacket(pkt)
+    }
+
+    /// Report battery state (optional; shown on the dispatch console).
+    private func sendPresence(force: Bool) {
+        guard mode == .publicNet, canSendNotice() else { return }
+        let now = Date().timeIntervalSince1970
+        if !force && now - lastPresenceAt < 30 { return }
+        let bat = max(0.0, min(1.0, Double(UIDevice.current.batteryLevel)))
+        let pct = UIDevice.current.batteryLevel < 0 ? -1 : Int(bat * 100)
+        let chg = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full ? 1 : 0
+        if sendNotice("{\"k\":\"st\",\"bat\":\(pct),\"chg\":\(chg)}") {
+            lastPresenceAt = now
+        }
+    }
+
+    /// Report the current location every 30 s while sharing is enabled (public mode).
+    private func sendLocationReport(force: Bool) {
+        guard mode == .publicNet, locationEnabled, canSendNotice() else { return }
+        let now = Date().timeIntervalSince1970
+        if !force && now - lastLocReportAt < 30 { return }
+        guard let (lat, lng) = locReporter?.last() else { return }
+        let json = String(format: "{\"k\":\"loc\",\"lat\":%.6f,\"lng\":%.6f}", lat, lng)
+        if sendNotice(json) { lastLocReportAt = now }
+    }
+
+    func setLocationEnabled(_ on: Bool) {
+        DispatchQueue.main.async {
+            self.locationEnabled = on
+            self.defaults.set(on, forKey: "loc_share")
+            if on {
+                if self.locReporter == nil { self.locReporter = LocationReporter() }
+                self.locReporter?.start()
+                self.sendLocationReport(force: true)
+            } else {
+                self.locReporter?.stop()
+            }
+        }
+    }
+
+    /// Server T_SYS notices: floor arbitration (busy/preempted/floor_turn), device stun/kill, restart.
+    private func handleSys(_ code: String, _ msg: String) {
+        DispatchQueue.main.async {
+            if code == "org_removed" {
+                if !msg.isEmpty { self.showNotice(msg) }
+                return
+            }
+            if code == "stunned" || code == "killed" {
+                self.deviceBlocked = true
+                self.deviceBlockedReason = msg.isEmpty
+                    ? (code == "killed" ? "设备已被管理员遥毙，禁止使用" : "设备已被管理员遥晕，暂停使用")
+                    : msg
+                self.stopTalk()
+                self.showNotice(self.deviceBlockedReason)
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                return
+            }
+            if code == "busy" || code == "preempted" {
+                self.stopTalk()
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+            }
+            if code == "floor_turn" {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+            }
+            if !msg.isEmpty { self.showNotice(msg) }
+        }
+    }
+
+    private func nameOf(_ id: Int) -> String {
+        if id == WProtocol.dispatchId { return "调度台" }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return peerMap[id]?.name ?? "设备 \(id)"
+    }
+
+    private func handleFloorNotice(_ m: [String: Any], now: TimeInterval) {
+        let op = (m["op"] as? String) ?? ""
+        let id = (m["id"] as? NSNumber)?.intValue ?? 0
+        let name = (m["name"] as? String) ?? ""
+        if op == "grant" {
+            if id != 0 && id != myId {
+                stateLock.lock()
+                speakerId = id
+                speakerName = name.isEmpty ? (peerMap[id]?.name ?? (id == WProtocol.dispatchId ? "调度台" : "设备")) : name
+                lastAudioAt = now
+                stateLock.unlock()
+                publishSpeaker()
+            }
+            return
+        }
+        if op == "release" || op == "revoked" {
+            stateLock.lock()
+            let same = (speakerId == id && !talkingFlag)
+            stateLock.unlock()
+            if same { endSpurt() }
+            return
+        }
+        if op == "preempted" {
+            let by = (m["by"] as? NSNumber)?.intValue ?? 0
+            let byName = (m["byName"] as? String) ?? ""
+            DispatchQueue.main.async {
+                self.stateLock.lock()
+                let talking = self.talkingFlag
+                self.stateLock.unlock()
+                if id == self.myId && talking { self.stopTalk() }
+                if by == self.myId || id == self.myId {
+                    let who = !byName.isEmpty ? byName : (by == self.myId ? self.nameOf(id) : self.nameOf(by))
+                    self.showNotice("您的讲话被 \(who) 以更高优先级抢占")
+                }
+            }
+            return
+        }
     }
 
     // MARK: Receive audio / ring
@@ -790,6 +1060,14 @@ final class WalkieEngine: ObservableObject {
         if ap.id == myId || ap.channel != channel { return }
         let now = Date().timeIntervalSince1970
 
+        if ap.type == WProtocol.pktNotice, let payload = ap.payload {
+            handleNotice(ap.id, payload, now)
+            return
+        }
+        if ap.type == WProtocol.pktText, let payload = ap.payload {
+            handleText(ap.id, payload)
+            return
+        }
         if ap.type == WProtocol.pktRing {
             handleRing(fromId: ap.id, direct: ap.seq == 1)
             return
@@ -830,6 +1108,42 @@ final class WalkieEngine: ObservableObject {
         stateLock.unlock()
         if publishSpeakerNeeded { publishSpeaker() }
         audio?.playPCM(payload)
+    }
+
+    private func handleNotice(_ fromId: Int, _ payload: Data, _ now: TimeInterval) {
+        guard let obj = try? JSONSerialization.jsonObject(with: payload),
+              let m = obj as? [String: Any] else { return }
+        let k = (m["k"] as? String) ?? ""
+        if k == "floor" {
+            handleFloorNotice(m, now: now)
+            return
+        }
+        if k == "sos" {
+            let nm = nameOf(fromId)
+            DispatchQueue.main.async {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                self.ringBanner = "\(nm) 发出 SOS 紧急求助"
+                self.ringWork?.cancel()
+                let w = DispatchWorkItem { [weak self] in self?.ringBanner = nil }
+                self.ringWork = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: w)
+            }
+            return
+        }
+    }
+
+    private func handleText(_ fromId: Int, _ payload: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: payload),
+              let m = obj as? [String: Any] else { return }
+        let raw = (m["text"] as? String) ?? ""
+        let text = String(raw.prefix(WProtocol.maxTextChars))
+        if text.isEmpty { return }
+        let nm = nameOf(fromId)
+        DispatchQueue.main.async {
+            self.lastTextMessage = "\(nm)：\(text)"
+            self.showNotice("\(nm)：\(text)")
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        }
     }
 
     private func endSpurt() {

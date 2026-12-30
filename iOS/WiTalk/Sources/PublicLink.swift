@@ -53,6 +53,7 @@ final class PublicLink {
     static let tRelay: UInt8 = 0x22
     static let tPong: UInt8 = 0x23
     static let tError: UInt8 = 0x24
+    static let tSys: UInt8 = 0x25
 
     private static let maxFrame = 16384
 
@@ -64,6 +65,7 @@ final class PublicLink {
     var onJoined: (() -> Void)?
     var onPeers: (([Member]) -> Void)?
     var onPacket: ((WAudioPacket) -> Void)?
+    var onSys: ((String, String) -> Void)?
 
     private let host: String
     private let port: Int
@@ -72,6 +74,7 @@ final class PublicLink {
     private let myId: Int
     private let pass: String
     private let store: FingerprintStore
+    private let sessionKey: Data
 
     private let queue = DispatchQueue(label: "witalk.publiclink")
     private var connection: NWConnection?
@@ -85,12 +88,14 @@ final class PublicLink {
     private var joined = false
     private var ready = false
     private var certMismatchMessage: String?
+    private var lastInboundAt: TimeInterval = 0
 
     private let done = DispatchSemaphore(value: 0)
 
     init(host: String, port: Int, room: String, name: String, myId: Int, pass: String,
          store: FingerprintStore,
-         onJoined: (() -> Void)?, onPeers: (([Member]) -> Void)?, onPacket: ((WAudioPacket) -> Void)?) {
+         onJoined: (() -> Void)?, onPeers: (([Member]) -> Void)?, onPacket: ((WAudioPacket) -> Void)?,
+         onSys: ((String, String) -> Void)? = nil) {
         self.host = host
         self.port = port
         self.room = room
@@ -101,6 +106,9 @@ final class PublicLink {
         self.onJoined = onJoined
         self.onPeers = onPeers
         self.onPacket = onPacket
+        self.onSys = onSys
+        let ch = Int(room.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        self.sessionKey = WProtocol.deriveKey(channel: ch, pass: pass)
     }
 
     /// Blocks the calling thread until the connection ends; the first call to close() or a network error ends it.
@@ -137,6 +145,16 @@ final class PublicLink {
 
     func close() {
         finish(nil)
+    }
+
+    /// Seconds since the last frame arrived from the server (0 when never heard from yet).
+    /// Used by the keep-alive watchdog: the server answers our 15 s PING with PONG, so a
+    /// long silence means the TCP connection is dead even though NWConnection has not noticed.
+    func secondsSinceInbound() -> TimeInterval {
+        stateLock.lock()
+        let t = lastInboundAt
+        stateLock.unlock()
+        return t <= 0 ? 0 : Date().timeIntervalSince1970 - t
     }
 
     // MARK: - Connection
@@ -190,6 +208,7 @@ final class PublicLink {
                 self.stateLock.lock()
                 let msg = self.certMismatchMessage
                 self.ready = true
+                self.lastInboundAt = Date().timeIntervalSince1970
                 self.stateLock.unlock()
                 if let msg = msg {
                     self.finish(.certificate(msg))
@@ -234,10 +253,12 @@ final class PublicLink {
 
     private func sendJoin() {
         let obj: [String: Any] = [
+            "v": 2,
             "room": room,
             "name": name,
             "pass": pass,
-            "id": myId
+            "id": myId,
+            "cv": WProtocol.appVersionCode
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
             finish(.network("加入请求编码失败"))
@@ -248,9 +269,15 @@ final class PublicLink {
 
     private func startPingTimer() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 15, repeating: 15)
+        timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
-            self?.sendFrame(type: PublicLink.tPing, body: Data())
+            guard let self = self else { return }
+            let idle = self.secondsSinceInbound()
+            if idle > 20 {
+                self.finish(.network("服务器长时间无响应，正在重连"))
+                return
+            }
+            self.sendFrame(type: PublicLink.tPing, body: Data())
         }
         timer.resume()
         pingTimer = timer
@@ -278,6 +305,9 @@ final class PublicLink {
             if isDone { return }
 
             if let data = data, !data.isEmpty {
+                self.stateLock.lock()
+                self.lastInboundAt = Date().timeIntervalSince1970
+                self.stateLock.unlock()
                 self.receiveBuffer.append(data)
                 if !self.processBuffer() { return }
             }
@@ -328,9 +358,13 @@ final class PublicLink {
             }
             return true
         case PublicLink.tRelay:
-            if let pkt = WProtocol.parseAudio(body) {
+            if let pkt = WProtocol.parseAudio(body, key: sessionKey, nowMs: WProtocol.nowMs()) {
                 onPacket?(pkt)
             }
+            return true
+        case PublicLink.tSys:
+            let info = PublicLink.parseInfo(body)
+            onSys?(info["code"] ?? "", info["msg"] ?? "")
             return true
         case PublicLink.tPong:
             return true
@@ -379,6 +413,18 @@ final class PublicLink {
             if id <= 0 { continue }
             let name = (m["name"] as? String) ?? "Radio"
             out.append(Member(id: id, name: name))
+        }
+        return out
+    }
+
+    private static func parseInfo(_ body: Data) -> [String: String] {
+        var out: [String: String] = [:]
+        if let obj = try? JSONSerialization.jsonObject(with: body),
+           let dict = obj as? [String: Any] {
+            for (k, v) in dict {
+                if let s = v as? String { out[k] = s }
+                else if let n = v as? NSNumber { out[k] = n.stringValue }
+            }
         }
         return out
     }

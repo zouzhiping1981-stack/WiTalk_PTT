@@ -7,6 +7,9 @@ import AVFoundation
 final class PTTAudio {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
+    /// Dedicated node that continuously renders near-silent buffers so iOS always sees
+    /// active audio output while the app is in the background / screen locked.
+    private let silenceNode = AVAudioPlayerNode()
     private let pcmFormat: AVAudioFormat
 
     private let playbackQueue = DispatchQueue(label: "witalk.audio.playback")
@@ -17,6 +20,8 @@ final class PTTAudio {
     private var hwFormat: AVAudioFormat?
     private var tapInstalled = false
     private var playerAttached = false
+    private var silenceAttached = false
+    private var keepAliveTimer: DispatchSourceTimer?
     private var started = false
 
     // Only touched on processQueue
@@ -65,6 +70,13 @@ final class PTTAudio {
             playerAttached = true
         }
 
+        if !silenceAttached {
+            engine.attach(silenceNode)
+            engine.connect(silenceNode, to: engine.mainMixerNode, format: pcmFormat)
+            silenceNode.volume = 0.05
+            silenceAttached = true
+        }
+
         if !tapInstalled {
             input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buffer, _ in
                 self?.capture(buffer)
@@ -75,7 +87,36 @@ final class PTTAudio {
         engine.prepare()
         try engine.start()
         player.play()
+        silenceNode.play()
         started = true
+        startKeepAlive()
+    }
+
+    /// True while the AVAudioEngine is actually running (audio IO active). A watchdog uses
+    /// this to detect the engine having been stopped by an interruption / route change.
+    var isRunning: Bool {
+        started && engine.isRunning
+    }
+
+    /// Continuously schedules silent output so the audio session stays "playing" and the
+    /// app keeps its background-audio execution time while the screen is locked.
+    private func startKeepAlive() {
+        keepAliveTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: playbackQueue)
+        t.schedule(deadline: .now() + 0.1, repeating: 0.4)
+        t.setEventHandler { [weak self] in
+            guard let self = self, self.started else { return }
+            let frames = AVAudioFrameCount(WProtocol.sampleRate / 2) // 0.5 s of silence
+            guard frames > 0,
+                  let buf = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: frames),
+                  let dst = buf.int16ChannelData?[0] else { return }
+            buf.frameLength = frames
+            memset(dst, 0, Int(frames) * MemoryLayout<Int16>.size)
+            self.silenceNode.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+            if !self.silenceNode.isPlaying { self.silenceNode.play() }
+        }
+        t.resume()
+        keepAliveTimer = t
     }
 
     private func capture(_ buffer: AVAudioPCMBuffer) {
@@ -169,12 +210,15 @@ final class PTTAudio {
     }
 
     func stop() {
+        keepAliveTimer?.cancel()
+        keepAliveTimer = nil
         processQueue.sync {
             self.transmitting = false
             self.pending.removeAll()
         }
         playbackQueue.sync {
             self.player.stop()
+            self.silenceNode.stop()
         }
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
@@ -186,6 +230,10 @@ final class PTTAudio {
         if playerAttached {
             engine.detach(player)
             playerAttached = false
+        }
+        if silenceAttached {
+            engine.detach(silenceNode)
+            silenceAttached = false
         }
         started = false
         procLock.lock()
